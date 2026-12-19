@@ -45,7 +45,7 @@ video and audio**, works over **WiFi or USB (adb)**, and needs no OBS Studio.
 ## Install
 
 ```bash
-git clone https://github.com/<you>/droidcam-bridge.git
+git clone https://github.com/<you>/droidcam-linux.git
 cd droidcam-bridge
 ./install.sh
 ```
@@ -161,7 +161,7 @@ loopback device.
 ## Project layout
 
 ```
-droidcam-bridge/
+droidcam-linux/
 ├── bin/droidcam-bridge        backend (Python 3, no GUI deps)
 ├── bin/droidcam-bridge-gui    PySide6 GUI
 ├── data/                      module configs, PipeWire drop-in, desktop entry
