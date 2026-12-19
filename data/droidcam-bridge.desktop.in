@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=DroidCam Bridge
+Comment=Use your phone as a webcam and microphone
+Exec=@BIN_DIR@/droidcam-bridge-gui
+Icon=camera-web
+Terminal=false
+Categories=AudioVideo;Video;
+StartupNotify=false

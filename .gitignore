@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.pyo
+*.log
+*.pid
+*.lock
+.venv/
+venv/
+build/
+dist/
+*.tar.gz
+*.AppImage
+.DS_Store

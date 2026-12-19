@@ -1,0 +1,610 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""DroidCam Bridge — GUI.
+
+Pick camera / microphone (or both), connect over WiFi (IP + port) or USB (adb),
+Start / Stop, and open a Test window to preview the video and listen to the
+microphone.
+"""
+import array
+import math
+import os
+import signal
+import subprocess
+import sys
+import time
+
+from PySide6.QtCore import Qt, QProcess, QTimer
+from PySide6.QtGui import QPixmap, QIcon
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QDialog, QVBoxLayout, QHBoxLayout,
+    QGridLayout, QGroupBox, QLabel, QLineEdit, QSpinBox, QComboBox,
+    QCheckBox, QPushButton, QPlainTextEdit, QProgressBar, QMessageBox,
+    QRadioButton, QButtonGroup, QSizePolicy,
+)
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+BACKEND = os.path.join(APP_DIR, "droidcam-bridge")
+PID_FILE = "/tmp/droidcam-bridge.pid"
+VIDEO_DEV = os.environ.get("DROIDCAM_VIDEO_DEV", "/dev/video3")
+MIC_TARGET = "droidcam-bridge-mic"
+DEFAULT_IP = os.environ.get("DROIDCAM_DEFAULT_IP", "192.168.1.100")
+
+
+def kill_stale_backend():
+    """Stop a backend left running by a previous session."""
+    try:
+        if os.path.exists(PID_FILE):
+            pid = int(open(PID_FILE).read().strip())
+            os.kill(pid, signal.SIGTERM)
+            for _ in range(20):
+                try:
+                    os.kill(pid, 0)
+                    time.sleep(0.1)
+                except OSError:
+                    break
+    except Exception:
+        pass
+
+
+class TestWindow(QDialog):
+    def __init__(self, cam, mic, parent=None):
+        super().__init__(parent, Qt.WindowType.Window)
+        self.setWindowTitle("DroidCam Bridge Test — Camera & Microphone")
+        self.resize(760, 600)
+        self.cam = cam
+        self.mic = mic
+        self.vproc = None
+        self.mproc = None
+        self.lproc = None
+        self.vbuf = bytearray()
+        self.cur_pix = None
+        self.mic_leftover = b""
+        self._closing = False
+        self.verr = ""
+
+        lay = QVBoxLayout(self)
+
+        # ---- video ----
+        self.lbl_video = QLabel("Camera waiting…")
+        self.lbl_video.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_video.setMinimumSize(640, 360)
+        self.lbl_video.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.lbl_video.setStyleSheet("background:#101010; color:#909090; font-size:15px; border-radius:6px;")
+        lay.addWidget(self.lbl_video, 1)
+        if not cam:
+            self.lbl_video.hide()
+
+        # ---- microphone ----
+        self.mic_box = QGroupBox("Microphone test")
+        ml = QVBoxLayout(self.mic_box)
+        row = QHBoxLayout()
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 100)
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(18)
+        self.bar.setStyleSheet(
+            "QProgressBar{border:1px solid #555;border-radius:4px;background:#222;}"
+            "QProgressBar::chunk{background:#2ecc71;border-radius:3px;}")
+        self.lbl_db = QLabel("level: — dB")
+        self.lbl_db.setMinimumWidth(120)
+        row.addWidget(QLabel("Sound level:"))
+        row.addWidget(self.bar, 1)
+        row.addWidget(self.lbl_db)
+        ml.addLayout(row)
+        self.chk_listen = QCheckBox("Play sound on speakers (hear yourself)")
+        ml.addWidget(self.chk_listen)
+        hint = QLabel("Tip: with speakers, keep the phone away from them to avoid feedback; headphones are better.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#888; font-size:11px;")
+        ml.addWidget(hint)
+        self.mic_status = QLabel("Microphone waiting…")
+        self.mic_status.setStyleSheet("color:#888;")
+        ml.addWidget(self.mic_status)
+        lay.addWidget(self.mic_box)
+        if not mic:
+            self.mic_box.hide()
+
+        bottom = QHBoxLayout()
+        note = QLabel("This window is for testing only; streaming continues after closing.")
+        note.setStyleSheet("color:#888;")
+        bottom.addWidget(note, 1)
+        btn_close = QPushButton("Close")
+        btn_close.clicked.connect(self.close)
+        bottom.addWidget(btn_close)
+        lay.addLayout(bottom)
+
+        self.chk_listen.toggled.connect(self.on_listen_toggled)
+
+        if cam:
+            self.start_video()
+        if mic:
+            self.start_mic()
+
+    # ---------- video ----------
+    def start_video(self):
+        if self._closing or not self.cam:
+            return
+        self.vproc = QProcess(self)
+        self.vproc.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
+        self.vproc.readyReadStandardOutput.connect(self.on_video_data)
+        self.vproc.readyReadStandardError.connect(self.on_video_err)
+        self.vproc.finished.connect(self.on_video_finished)
+        self.vproc.errorOccurred.connect(self.on_video_finished)
+        self.verr = ""
+        args = ["-hide_banner", "-loglevel", "error", "-fflags", "nobuffer",
+                "-f", "v4l2", "-i", VIDEO_DEV,
+                "-vf", "scale=640:-2", "-r", "15", "-f", "mjpeg", "-q:v", "6", "-"]
+        self.vproc.start("ffmpeg", args)
+
+    def on_video_err(self):
+        if self.vproc is not None:
+            try:
+                self.verr = (self.verr + bytes(self.vproc.readAllStandardError()).decode("utf-8", "replace"))[-400:]
+            except Exception:
+                pass
+
+    def on_video_finished(self, *a):
+        self.vproc = None
+        if self._closing or not self.cam:
+            return
+        if self.cur_pix is None:
+            self.lbl_video.setText("Camera waiting… (retrying)")
+        QTimer.singleShot(800, self._restart_video)
+
+    def _restart_video(self):
+        if self._closing or not self.cam:
+            return
+        if self.vproc is None:
+            self.start_video()
+
+    def on_video_data(self):
+        if not self.vproc:
+            return
+        self.vbuf += bytes(self.vproc.readAllStandardOutput())
+        got = False
+        while True:
+            i = self.vbuf.find(b"\xff\xd8")
+            if i < 0:
+                self.vbuf.clear()
+                break
+            if i > 0:
+                del self.vbuf[:i]
+            j = self.vbuf.find(b"\xff\xd9", 2)
+            if j < 0:
+                if len(self.vbuf) > 4_000_000:
+                    self.vbuf.clear()
+                break
+            frame = bytes(self.vbuf[:j + 2])
+            del self.vbuf[:j + 2]
+            pix = QPixmap()
+            if pix.loadFromData(frame, "JPEG"):
+                self.cur_pix = pix
+                got = True
+        if got:
+            self.show_pix()
+
+    def show_pix(self):
+        if self.cur_pix is None:
+            return
+        scaled = self.cur_pix.scaled(self.lbl_video.size(), Qt.AspectRatioMode.KeepAspectRatio,
+                                     Qt.TransformationMode.SmoothTransformation)
+        self.lbl_video.setPixmap(scaled)
+
+    # ---------- microphone ----------
+    def start_mic(self):
+        if self._closing or not self.mic:
+            return
+        self.mproc = QProcess(self)
+        self.mproc.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
+        self.mproc.readyReadStandardOutput.connect(self.on_mic_data)
+        self.mproc.finished.connect(self.on_mic_finished)
+        self.mproc.errorOccurred.connect(self.on_mic_finished)
+        self.mproc.start("pw-cat", ["--record", "--raw", "--target=%s" % MIC_TARGET,
+                                    "--format=s16", "--rate=16000", "--channels=1",
+                                    "--latency=50ms", "-"])
+
+    def on_mic_finished(self, *a):
+        self.mproc = None
+        if self._closing or not self.mic:
+            return
+        self.mic_status.setText("Microphone waiting… (retrying)")
+        self.mic_status.setStyleSheet("color:#888;")
+        QTimer.singleShot(1000, self._restart_mic)
+
+    def _restart_mic(self):
+        if self._closing or not self.mic:
+            return
+        if self.mproc is None:
+            self.start_mic()
+
+    def on_mic_data(self):
+        if self._closing or not self.mproc:
+            return
+        data = self.mic_leftover + bytes(self.mproc.readAllStandardOutput())
+        if len(data) % 2:
+            self.mic_leftover = data[-1:]
+            data = data[:-1]
+        else:
+            self.mic_leftover = b""
+        if not data:
+            return
+        if self.chk_listen.isChecked():
+            if self.lproc is None or self.lproc.state() == QProcess.ProcessState.NotRunning:
+                self.start_listen()
+            if self.lproc is not None:
+                self.lproc.write(data)
+        arr = array.array("h")
+        arr.frombytes(data)
+        n = len(arr)
+        if n == 0:
+            return
+        s = 0
+        for v in arr:
+            s += v * v
+        rms = math.sqrt(s / n) / 32768.0
+        db = 20.0 * math.log10(max(rms, 1e-6))
+        db = max(-90.0, min(0.0, db))
+        pct = int(max(0.0, min(100.0, (db + 60.0) / 60.0 * 100.0)))
+        self.bar.setValue(pct)
+        self.lbl_db.setText("level: %.0f dB" % db)
+        if db > -45:
+            self.mic_status.setText("Sound detected ✓")
+            self.mic_status.setStyleSheet("color:#2ecc71;")
+        elif db > -65:
+            self.mic_status.setText("Low level (speak near the phone)")
+            self.mic_status.setStyleSheet("color:#f1c40f;")
+        else:
+            self.mic_status.setText("Silent (phone microphone muted / far away?)")
+            self.mic_status.setStyleSheet("color:#888;")
+
+    def start_listen(self):
+        if self._closing:
+            return
+        self.lproc = QProcess(self)
+        self.lproc.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
+        self.lproc.start("pw-cat", ["--playback", "--raw", "--format=s16", "--rate=16000",
+                                    "--channels=1", "--latency=150ms", "-"])
+
+    def stop_listen(self):
+        if self.lproc is not None:
+            try:
+                self.lproc.closeWriteChannel()
+                self.lproc.terminate()
+                if not self.lproc.waitForFinished(400):
+                    self.lproc.kill()
+                    self.lproc.waitForFinished(200)
+            except Exception:
+                pass
+            self.lproc = None
+
+    def on_listen_toggled(self, on):
+        if self._closing:
+            return
+        if on:
+            if self.lproc is None or self.lproc.state() == QProcess.ProcessState.NotRunning:
+                self.start_listen()
+        else:
+            self.stop_listen()
+
+    # ---------- closing ----------
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self.show_pix()
+
+    def closeEvent(self, ev):
+        self._closing = True
+        self.stop_listen()
+        for p in (self.vproc, self.mproc):
+            if p is not None:
+                try:
+                    p.terminate()
+                    if not p.waitForFinished(600):
+                        p.kill()
+                except Exception:
+                    pass
+        self.vproc = None
+        self.mproc = None
+        super().closeEvent(ev)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("DroidCam Bridge — Phone Webcam & Microphone")
+        ic = QIcon.fromTheme("camera-web")
+        if ic.isNull():
+            ic = QIcon.fromTheme("camera-video")
+        self.setWindowIcon(ic)
+
+        self.proc = None
+        self.running = False
+        self.video_ok = False
+        self.audio_ok = False
+        self.active_cam = False
+        self.active_mic = False
+        self.test_win = None
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(10)
+
+        # ---------- connection ----------
+        gb_conn = QGroupBox("Connection")
+        gl = QGridLayout(gb_conn)
+        self.rb_wifi = QRadioButton("WiFi")
+        self.rb_usb = QRadioButton("USB (adb)")
+        self.rb_wifi.setChecked(True)
+        grp = QButtonGroup(self)
+        grp.addButton(self.rb_wifi)
+        grp.addButton(self.rb_usb)
+        gl.addWidget(self.rb_wifi, 0, 0)
+        gl.addWidget(QLabel("IP:"), 0, 1)
+        self.ed_ip = QLineEdit(DEFAULT_IP)
+        self.ed_ip.setMinimumWidth(150)
+        gl.addWidget(self.ed_ip, 0, 2)
+        gl.addWidget(QLabel("Port:"), 0, 3)
+        self.sp_port = QSpinBox()
+        self.sp_port.setRange(1, 65535)
+        self.sp_port.setValue(4747)
+        gl.addWidget(self.sp_port, 0, 4)
+        gl.setColumnStretch(5, 1)
+        gl.addWidget(self.rb_usb, 1, 0)
+        lbl_usb = QLabel("Phone must be connected by USB with USB debugging enabled (IP/port ignored).")
+        lbl_usb.setStyleSheet("color:#888; font-size:11px;")
+        gl.addWidget(lbl_usb, 1, 1, 1, 4)
+        self.rb_wifi.toggled.connect(self.on_mode_changed)
+        root.addWidget(gb_conn)
+
+        # ---------- what to share ----------
+        gb_mode = QGroupBox("What to share?")
+        ml = QGridLayout(gb_mode)
+        self.chk_cam = QCheckBox("Camera (webcam)")
+        self.chk_mic = QCheckBox("Microphone")
+        self.cmb_res = QComboBox()
+        self.cmb_res.addItem("640x480  (no watermark, low CPU)", "640x480")
+        self.cmb_res.addItem("1280x720  (HD, watermarked in free app)", "1280x720")
+        self.cmb_res.addItem("1920x1080  (Full HD, Pro required)", "1920x1080")
+        self.cmb_res.setCurrentIndex(1)
+        self.cmb_rot = QComboBox()
+        self.cmb_rot.addItem("None (0°)", 0)
+        self.cmb_rot.addItem("90° right", 90)
+        self.cmb_rot.addItem("180°", 180)
+        self.cmb_rot.addItem("90° left (270°)", 270)
+        self.cmb_rot.setToolTip("If the image is sideways when the phone is held upright, try one of the 90° options.")
+        ml.addWidget(self.chk_cam, 0, 0)
+        ml.addWidget(QLabel("Resolution:"), 0, 1)
+        ml.addWidget(self.cmb_res, 0, 2)
+        ml.addWidget(self.chk_mic, 1, 0)
+        ml.addWidget(QLabel("Rotation:"), 1, 1)
+        ml.addWidget(self.cmb_rot, 1, 2)
+        self.cmb_rot.currentIndexChanged.connect(self.on_rotation_changed)
+        self.chk_cam.toggled.connect(self.update_ui_state)
+        self.chk_mic.toggled.connect(self.update_ui_state)
+        self.chk_cam.setChecked(True)
+        self.chk_mic.setChecked(True)
+        out = QLabel("Outputs →  Camera: <b>DroidCam Bridge</b> (virtual camera)   ·   Microphone: "
+                     "<b>DroidCam Bridge Microphone</b> (system default)")
+        out.setStyleSheet("color:#999; font-size:11px;")
+        ml.addWidget(out, 2, 0, 1, 3)
+        ml.setColumnStretch(3, 1)
+        root.addWidget(gb_mode)
+
+        # ---------- buttons ----------
+        row = QHBoxLayout()
+        self.btn_start = QPushButton("Start")
+        self.btn_stop = QPushButton("Stop")
+        self.btn_test = QPushButton("Test…")
+        self.btn_start.setMinimumHeight(34)
+        self.btn_stop.setMinimumHeight(34)
+        self.btn_test.setMinimumHeight(34)
+        self.btn_start.setStyleSheet("QPushButton{font-weight:bold;}")
+        row.addWidget(self.btn_start, 2)
+        row.addWidget(self.btn_stop, 1)
+        row.addWidget(self.btn_test, 1)
+        root.addLayout(row)
+
+        self.lbl_status = QLabel("Ready. Open the DroidCam app on your phone and press Start.")
+        self.lbl_status.setWordWrap(True)
+        f = self.lbl_status.font()
+        f.setBold(True)
+        self.lbl_status.setFont(f)
+        root.addWidget(self.lbl_status)
+
+        self.txt_log = QPlainTextEdit()
+        self.txt_log.setReadOnly(True)
+        self.txt_log.setMaximumHeight(130)
+        self.txt_log.setStyleSheet("font-family: monospace; font-size: 11px;")
+        self.txt_log.setPlaceholderText("Connection log appears here…")
+        root.addWidget(self.txt_log)
+
+        self.btn_start.clicked.connect(self.on_start)
+        self.btn_stop.clicked.connect(self.on_stop)
+        self.btn_test.clicked.connect(self.on_test)
+
+        self.setMinimumWidth(640)
+        self.update_ui_state()
+
+    # ---------- state ----------
+    def on_mode_changed(self):
+        self.update_ui_state()
+
+    def on_rotation_changed(self, *a):
+        # Restart the bridge with the new rotation if it is running
+        if self.running and self.active_cam:
+            self.lbl_status.setText("Rotation changed, restarting…")
+            self.on_stop()
+            QTimer.singleShot(400, self.on_start)
+
+    def update_ui_state(self):
+        if not hasattr(self, "btn_start"):
+            return
+        wifi = self.rb_wifi.isChecked()
+        self.ed_ip.setEnabled(wifi)
+        self.sp_port.setEnabled(wifi)
+        self.cmb_res.setEnabled(self.chk_cam.isChecked() and not self.running)
+        self.cmb_rot.setEnabled(self.chk_cam.isChecked())
+        self.rb_wifi.setEnabled(not self.running)
+        self.rb_usb.setEnabled(not self.running)
+        self.chk_cam.setEnabled(not self.running)
+        self.chk_mic.setEnabled(not self.running)
+        self.btn_start.setEnabled(not self.running)
+        self.btn_stop.setEnabled(self.running)
+        self.btn_test.setEnabled(self.running)
+
+    def log_append(self, text):
+        for line in text.splitlines():
+            if line.strip():
+                self.txt_log.appendPlainText(line.rstrip())
+
+    def refresh_status(self):
+        if not self.running:
+            return
+        parts = []
+        if self.active_cam:
+            parts.append("camera ✓" if self.video_ok else "camera waiting…")
+        if self.active_mic:
+            parts.append("microphone ✓" if self.audio_ok else "microphone waiting…")
+        if self.video_ok or self.audio_ok:
+            self.lbl_status.setText("Connected: " + " | ".join(parts))
+        else:
+            self.lbl_status.setText("Connecting… Is the DroidCam app open on the phone and the IP/port correct?")
+
+    # ---------- start / stop ----------
+    def on_start(self):
+        cam = self.chk_cam.isChecked()
+        mic = self.chk_mic.isChecked()
+        if not cam and not mic:
+            QMessageBox.warning(self, "No selection", "Select at least Camera or Microphone.")
+            return
+        if self.rb_wifi.isChecked():
+            ip = self.ed_ip.text().strip()
+            if not ip:
+                QMessageBox.warning(self, "No IP", "Enter the WiFi IP address of the phone.")
+                return
+            port = self.sp_port.value()
+            args = ["--wifi", ip, "--port", str(port)]
+        else:
+            ok = False
+            try:
+                r = subprocess.run(["adb", "devices"], capture_output=True, text=True, timeout=5)
+                ok = any(l.strip().endswith("\tdevice") for l in r.stdout.splitlines()[1:])
+            except Exception:
+                ok = False
+            if not ok:
+                QMessageBox.warning(self, "USB device not found",
+                                    "adb does not see a device.\n\n"
+                                    "• Is the USB cable plugged in and a data cable?\n"
+                                    "• Is USB debugging enabled in Developer options on the phone?\n"
+                                    "• Did you accept the 'Allow USB debugging' prompt on the phone?")
+                return
+            args = ["--usb", "--port", str(self.sp_port.value())]
+        res = self.cmb_res.currentData() if cam else "640x480"
+        args += ["--res", res, "--rotate", str(self.cmb_rot.currentData() if cam else 0)]
+        if not mic:
+            args.append("--video-only")
+        if not cam:
+            args.append("--audio-only")
+
+        kill_stale_backend()
+        if self.test_win is not None:
+            self.test_win.close()
+            self.test_win = None
+
+        self.active_cam = cam
+        self.active_mic = mic
+        self.video_ok = False
+        self.audio_ok = False
+        self.txt_log.clear()
+        self.txt_log.appendPlainText("$ droidcam-bridge " + " ".join(args))
+
+        self.proc = QProcess(self)
+        self.proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.proc.readyReadStandardOutput.connect(self.on_proc_output)
+        self.proc.finished.connect(self.on_proc_finished)
+        self.proc.start("python3", [BACKEND] + args)
+        self.running = True
+        self.lbl_status.setText("Starting…")
+        self.update_ui_state()
+
+    def on_proc_output(self):
+        if self.proc is None:
+            return
+        text = bytes(self.proc.readAllStandardOutput()).decode("utf-8", "replace")
+        self.log_append(text)
+        for line in text.splitlines():
+            if "video stream started" in line:
+                self.video_ok = True
+            elif "audio stream started" in line:
+                self.audio_ok = True
+        self.refresh_status()
+
+    def _finish_state(self):
+        self.running = False
+        self.video_ok = False
+        self.audio_ok = False
+        if self.test_win is not None:
+            self.test_win.close()
+            self.test_win = None
+        self.lbl_status.setText("Stopped.")
+        self.update_ui_state()
+
+    def on_proc_finished(self, *a):
+        # ignore late signals from an old QProcess so a new session is not disturbed
+        if self.sender() is not self.proc:
+            return
+        self.proc = None
+        self._finish_state()
+
+    def on_stop(self):
+        p = self.proc
+        if p is None:
+            return
+        self.lbl_status.setText("Stopping…")
+        try:
+            p.terminate()
+            if not p.waitForFinished(2000):
+                p.kill()
+                p.waitForFinished(1000)
+        except Exception:
+            pass
+        if self.proc is p:
+            self.proc = None
+            self._finish_state()
+
+    def on_test(self):
+        if not self.running:
+            return
+        if self.test_win is not None and self.test_win.isVisible():
+            self.test_win.raise_()
+            self.test_win.activateWindow()
+            return
+        self.test_win = TestWindow(self.active_cam, self.active_mic, self)
+        self.test_win.show()
+
+    def closeEvent(self, ev):
+        if self.test_win is not None:
+            self.test_win.close()
+        if self.running and self.proc is not None:
+            try:
+                self.proc.terminate()
+                if not self.proc.waitForFinished(1500):
+                    self.proc.kill()
+            except Exception:
+                pass
+        ev.accept()
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("DroidCam Bridge")
+    app.setDesktopFileName("droidcam-bridge")
+    w = MainWindow()
+    w.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

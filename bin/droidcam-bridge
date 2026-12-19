@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""DroidCam Bridge — backend (DroidCam 10.x modern HTTP protocol -> Linux).
+
+  Video : /dev/video3  (virtual camera labeled "DroidCam Bridge")
+  Audio : DroidCam Bridge Microphone (PipeWire source fed via ALSA loopback
+          hw:Loopback,0,0 -> hw:Loopback,1,0)
+
+Normally started by the GUI (droidcam-bridge-gui).  CLI usage:
+
+  droidcam-bridge --wifi 192.168.1.50 --port 4747     # camera + microphone
+  droidcam-bridge --usb --port 4747                   # USB (adb)
+  droidcam-bridge --wifi 192.168.1.50 --audio-only    # microphone only
+  droidcam-bridge --wifi 192.168.1.50 --video-only    # camera only
+  options: --res WxH (--640/--720/--1080), --rotate 0|90|180|270
+
+The video stream is opened first; DroidCam only serves audio while a video
+session is active.  Audio is requested on a second connection and is decoded
+by ffmpeg (AAC -> 16 kHz mono S16LE) into the playback side of the ALSA
+loopback; the PipeWire source created by the installer reads the capture side.
+"""
+import fcntl
+import os
+import re
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+VIDEO_DEV = os.environ.get("DROIDCAM_VIDEO_DEV", "/dev/video3")
+DEF_WIFI = os.environ.get("DROIDCAM_DEFAULT_IP", "192.168.1.100")
+NONCE = 5912
+NO_PTS = 0xFFFFFFFFFFFFFFFF
+FFMPEG = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-fflags", "nobuffer"]
+PID_FILE = "/tmp/droidcam-bridge.pid"
+LOCK_FILE = "/tmp/droidcam-bridge.lock"
+CARD_LABEL = "DroidCam Bridge"
+_procs = []
+
+CFG = {"force_wifi": None, "force_usb": False, "port": 4747,
+       "width": 1280, "height": 720, "video": True, "audio": True, "rotate": 0}
+_adb_cache = {"t": 0.0, "val": None}
+
+
+def log(*a):
+    line = time.strftime("%H:%M:%S ") + " ".join(str(x) for x in a)
+    print(line, flush=True)
+
+
+def _kill_procs():
+    for p in _procs:
+        try:
+            p.kill()
+        except Exception:
+            pass
+
+
+def _os_id():
+    """Distribution ID for the /os/... field (e.g. arch, ubuntu, fedora)."""
+    try:
+        with open("/etc/os-release", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.startswith("ID="):
+                    val = line.strip().split("=", 1)[1].strip().strip('"').strip("'").lower()
+                    val = re.sub(r"[^a-z0-9._-]", "", val)
+                    if val:
+                        return val
+    except Exception:
+        pass
+    return "linux"
+
+
+OS_ID = _os_id()
+
+
+def recvn(s, n):
+    buf = bytearray()
+    while len(buf) < n:
+        d = s.recv(n - len(buf))
+        if not d:
+            return b""
+        buf += d
+    return bytes(buf)
+
+
+def adts_header(asc, payload_len):
+    """Build a 7-byte ADTS header (MPEG-4, AAC-LC, no CRC) from AudioSpecificConfig."""
+    aot = (asc[0] >> 3) & 0x1F
+    freq_idx = ((asc[0] & 0x07) << 1) | ((asc[1] >> 7) & 0x01)
+    chan = (asc[1] >> 3) & 0x0F
+    profile = max(0, aot - 1)
+    flen = payload_len + 7
+    h = bytearray(7)
+    h[0] = 0xFF
+    h[1] = 0xF1  # MPEG-4, layer 0, no CRC
+    h[2] = ((profile & 0x03) << 6) | ((freq_idx & 0x0F) << 2) | ((chan >> 2) & 0x01)
+    h[3] = ((chan & 0x03) << 6) | ((flen >> 11) & 0x03)
+    h[4] = (flen >> 3) & 0xFF
+    h[5] = ((flen & 0x07) << 5) | 0x1F
+    h[6] = 0xFC
+    return bytes(h)
+
+
+def ensure_video_dev():
+    if os.path.exists(VIDEO_DEV):
+        return True
+    m = re.search(r"(\d+)$", VIDEO_DEV)
+    nr = int(m.group(1)) if m else 3
+    log("loading v4l2loopback module...")
+    try:
+        subprocess.run(
+            ["sudo", "modprobe", "v4l2loopback", "devices=1", "video_nr=%d" % nr,
+             "card_label=%s" % CARD_LABEL, "exclusive_caps=1"],
+            check=True)
+    except Exception as e:
+        log("ERROR: could not load v4l2loopback:", e)
+        return False
+    for _ in range(20):
+        if os.path.exists(VIDEO_DEV):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def parse_args():
+    force_wifi = None
+    force_usb = False
+    port = 4747
+    width, height = 1280, 720
+    video = True
+    audio = True
+    rotate = 0
+    args = sys.argv[1:]
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--wifi":
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                force_wifi = args[i + 1]
+                i += 2
+            else:
+                force_wifi = DEF_WIFI
+                i += 1
+            continue
+        if a == "--usb":
+            force_usb = True
+            i += 1
+            continue
+        if a == "--port" and i + 1 < len(args):
+            try:
+                port = int(args[i + 1])
+            except Exception:
+                pass
+            i += 2
+            continue
+        if a == "--res" and i + 1 < len(args):
+            try:
+                w, h = args[i + 1].lower().split("x")
+                width, height = int(w), int(h)
+            except Exception:
+                pass
+            i += 2
+            continue
+        if a == "--640":
+            width, height = 640, 480
+            i += 1
+            continue
+        if a == "--720":
+            width, height = 1280, 720
+            i += 1
+            continue
+        if a == "--1080":
+            width, height = 1920, 1080
+            i += 1
+            continue
+        if a == "--rotate" and i + 1 < len(args):
+            try:
+                r = int(args[i + 1])
+                rotate = r if r in (0, 90, 180, 270) else 0
+            except Exception:
+                pass
+            i += 2
+            continue
+        if a == "--video-only":
+            audio = False
+            i += 1
+            continue
+        if a == "--audio-only":
+            video = False
+            i += 1
+            continue
+        i += 1
+    CFG.update(force_wifi=force_wifi, force_usb=force_usb, port=port,
+               width=width, height=height, video=video, audio=audio, rotate=rotate)
+
+
+def _adb_forward(port):
+    if not shutil.which("adb"):
+        return False
+    try:
+        out = subprocess.run(["adb", "devices"], capture_output=True, text=True, timeout=4).stdout
+        if not any(l.strip().endswith("\tdevice") for l in out.splitlines()[1:]):
+            return False
+        subprocess.run(["adb", "forward", "tcp:%d" % port, "tcp:%d" % port],
+                       capture_output=True, timeout=4)
+        return True
+    except Exception:
+        return False
+
+
+def current_host():
+    """Return (host, port, mode)."""
+    port = CFG["port"]
+    if CFG["force_wifi"]:
+        return CFG["force_wifi"], port, "WiFi"
+    if CFG["force_usb"]:
+        _adb_forward(port)
+        return "127.0.0.1", port, "USB (adb)"
+    now = time.time()
+    if now - _adb_cache["t"] > 3.0:
+        if _adb_forward(port):
+            _adb_cache["val"] = ("127.0.0.1", port, "USB (adb)")
+        else:
+            _adb_cache["val"] = (DEF_WIFI, port, "WiFi")
+        _adb_cache["t"] = now
+    return _adb_cache["val"]
+
+
+_stop = False
+
+
+def video_loop():
+    width, height = CFG["width"], CFG["height"]
+    req = ("GET /v5/video/jpg/%dx%d/port/0/os/%s/obs/30.0.0/client/251/hdr/0/nonce/%d/"
+           % (width, height, OS_ID, NONCE)).encode()
+    ff = None
+    discard_logged = False
+    while not _stop:
+        s = None
+        try:
+            host, port, mode = current_host()
+            s = socket.create_connection((host, port), timeout=5)
+            s.settimeout(5)
+            s.sendall(req)
+            while not _stop:
+                hdr = recvn(s, 12)
+                if len(hdr) != 12:
+                    raise ConnectionError("connection closed")
+                pts, ln = struct.unpack(">QI", hdr)
+                if ln > 20_000_000:
+                    raise ConnectionError("invalid frame size: %d" % ln)
+                payload = recvn(s, ln)
+                if len(payload) != ln:
+                    raise ConnectionError("incomplete data")
+                if pts == NO_PTS:
+                    continue
+                if not CFG["video"]:
+                    # microphone only: keep the video stream open (it activates
+                    # the audio path in the app) but discard the frames
+                    if not discard_logged:
+                        log("camera off: reading video stream only to activate the app [%s]" % mode)
+                        discard_logged = True
+                    continue
+                if ff is None or ff.poll() is not None:
+                    if ff is not None:
+                        try:
+                            ff.kill()
+                        except Exception:
+                            pass
+                    vf = []
+                    rot = CFG["rotate"]
+                    if rot == 90:
+                        vf = ["-vf", "transpose=1"]        # 90 degrees clockwise
+                    elif rot == 180:
+                        vf = ["-vf", "hflip,vflip"]
+                    elif rot == 270:
+                        vf = ["-vf", "transpose=2"]        # 90 degrees counter-clockwise
+                    ff = subprocess.Popen(
+                        FFMPEG + ["-probesize", "32", "-analyzeduration", "0",
+                                  "-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", "30", "-i", "pipe:0"]
+                        + vf +
+                        ["-f", "v4l2", "-pix_fmt", "yuv420p", VIDEO_DEV],
+                        stdin=subprocess.PIPE)
+                    _procs.append(ff)
+                    rtxt = (", rotation %d deg" % rot) if rot else ""
+                    log("video stream started -> %s (%dx%d%s) [%s]" % (VIDEO_DEV, width, height, rtxt, mode))
+                try:
+                    ff.stdin.write(payload)
+                    ff.stdin.flush()
+                except (BrokenPipeError, OSError):
+                    raise ConnectionError("ffmpeg video pipe closed")
+        except Exception as e:
+            if not _stop:
+                log("video:", e, "- retrying in 2 s")
+            if ff is not None:
+                try:
+                    ff.kill()
+                except Exception:
+                    pass
+                ff = None
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+            if not _stop:
+                time.sleep(2)
+
+
+def audio_loop():
+    req = b"GET /v2/audio"
+    ff = None
+    prebuf = []
+    while not _stop:
+        s = None
+        try:
+            host, port, mode = current_host()
+            s = socket.create_connection((host, port), timeout=5)
+            s.settimeout(5)
+            s.sendall(req)
+            asc = None
+            prebuf = []
+            while not _stop:
+                hdr = recvn(s, 12)
+                if len(hdr) != 12:
+                    raise ConnectionError("connection closed")
+                pts, ln = struct.unpack(">QI", hdr)
+                if ln > 1_000_000:
+                    raise ConnectionError("invalid audio packet: %d" % ln)
+                payload = recvn(s, ln)
+                if len(payload) != ln:
+                    raise ConnectionError("incomplete data")
+                if pts == NO_PTS:
+                    asc = payload
+                    continue
+                if asc is None or len(asc) < 2:
+                    continue
+                if ff is None or ff.poll() is not None:
+                    # Jitter buffer: collect the first ~280 ms of frames before
+                    # starting playback.  DroidCam delivers AAC frames in small
+                    # bursts; without this lead the ALSA loopback underruns and
+                    # the audio sounds choppy.
+                    prebuf.append(payload)
+                    if len(prebuf) < 12:
+                        continue
+                    ff = subprocess.Popen(
+                        FFMPEG + ["-probesize", "32", "-analyzeduration", "0",
+                                  "-f", "aac", "-i", "pipe:0",
+                                  "-ar", "16000", "-ac", "1", "-sample_fmt", "s16",
+                                  "-f", "alsa", "hw:Loopback,0,0"],
+                        stdin=subprocess.PIPE)
+                    _procs.append(ff)
+                    try:
+                        for p0 in prebuf:
+                            ff.stdin.write(adts_header(asc, len(p0)) + p0)
+                        ff.stdin.flush()
+                    except (BrokenPipeError, OSError):
+                        raise ConnectionError("ffmpeg audio pipe closed")
+                    prebuf.clear()
+                    log("audio stream started -> hw:Loopback,0,0 (DroidCam Bridge Microphone) [%s] (280 ms pre-buffer)" % mode)
+                    continue
+                try:
+                    ff.stdin.write(adts_header(asc, len(payload)) + payload)
+                    ff.stdin.flush()
+                except (BrokenPipeError, OSError):
+                    raise ConnectionError("ffmpeg audio pipe closed")
+        except Exception as e:
+            if not _stop:
+                log("audio:", e, "- retrying in 1.5 s")
+            if ff is not None:
+                try:
+                    ff.kill()
+                except Exception:
+                    pass
+                ff = None
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+            if not _stop:
+                time.sleep(1.5)
+
+
+def main():
+    global _stop
+
+    def on_sig(signum, frame):
+        global _stop
+        _stop = True
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGINT, on_sig)
+    signal.signal(signal.SIGTERM, on_sig)
+
+    parse_args()
+    if not CFG["video"] and not CFG["audio"]:
+        print("ERROR: select camera and/or microphone")
+        sys.exit(1)
+
+    lock = open(LOCK_FILE, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("DroidCam bridge is already running")
+        sys.exit(0)
+    with open(PID_FILE, "w") as f:
+        f.write(str(os.getpid()))
+
+    if CFG["video"] and not ensure_video_dev():
+        sys.exit(1)
+
+    host, port, mode = current_host()
+    what = ("camera+microphone" if CFG["video"] and CFG["audio"] else
+            ("camera" if CFG["video"] else "microphone"))
+    print("DroidCam bridge: %s | %s | %dx%d" % (mode, what, CFG["width"], CFG["height"]))
+    print("  Camera    : %s (shows up as '%s')" % (VIDEO_DEV, CARD_LABEL) if CFG["video"] else "  Camera    : off")
+    print("  Microphone: DroidCam Bridge Microphone (PipeWire)" if CFG["audio"] else "  Microphone: off")
+    log("started: %s port=%d %dx%d video=%d audio=%d" % (
+        mode, port, CFG["width"], CFG["height"], CFG["video"], CFG["audio"]))
+
+    tv = threading.Thread(target=video_loop, daemon=True)
+    ta = threading.Thread(target=audio_loop, daemon=True)
+    tv.start()
+    if CFG["audio"]:
+        time.sleep(0.4)
+        ta.start()
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        _stop = True
+        _kill_procs()
+        try:
+            os.unlink(LOCK_FILE)
+        except OSError:
+            pass
+        print("\nDroidCam bridge stopped.")
+
+
+if __name__ == "__main__":
+    main()
