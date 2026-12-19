@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Webcam &amp; Microphone Test — DroidCam Bridge</title>
+<style>
+  :root{
+    --bg:#0e1116; --panel:#161b23; --panel2:#1c232e; --border:#2a3442;
+    --text:#e6edf3; --muted:#8b98a5; --accent:#3b82f6; --ok:#2ecc71; --warn:#f1c40f; --err:#e74c3c;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+  header{padding:18px 22px 8px}
+  header h1{margin:0;font-size:20px}
+  header p{margin:4px 0 0;color:var(--muted);font-size:12px}
+  main{max-width:1180px;margin:0 auto;padding:10px 18px 30px}
+  .panel{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:12px}
+  .row{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center}
+  .row + .row{margin-top:10px}
+  label{color:var(--muted);font-size:12px;display:inline-flex;gap:6px;align-items:center}
+  label.chk{color:var(--text);font-size:13px}
+  select,input[type=range]{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 8px;font-size:13px;max-width:280px}
+  button{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:7px 14px;font-size:13px;cursor:pointer}
+  button:hover{border-color:var(--accent)}
+  button:disabled{opacity:.45;cursor:default}
+  button.primary{background:var(--accent);border-color:var(--accent);font-weight:600}
+  .grid{display:grid;grid-template-columns:3fr 2fr;gap:12px}
+  @media (max-width:900px){.grid{grid-template-columns:1fr}}
+  .card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:12px 14px}
+  .card h2{margin:0 0 8px;font-size:15px}
+  .video-wrap{position:relative;background:#000;border-radius:8px;overflow:hidden;min-height:280px;display:flex;align-items:center;justify-content:center}
+  video{width:100%;height:auto;max-height:560px;display:block;background:#000}
+  video.mirror{transform:scaleX(-1)}
+  .badge{position:absolute;left:10px;top:10px;background:rgba(0,0,0,.65);padding:4px 9px;border-radius:6px;font-size:12px;color:#cfd8e3}
+  .placeholder{color:var(--muted);font-size:14px;padding:20px;text-align:center}
+  .meter{height:22px;background:#0b0f14;border:1px solid var(--border);border-radius:6px;overflow:hidden;margin:6px 0}
+  #meterFill{height:100%;width:0%;background:linear-gradient(90deg,#2ecc71 0%,#f1c40f 70%,#e74c3c 100%);transition:width .05s linear}
+  .lvl{display:flex;justify-content:space-between;align-items:baseline;color:var(--muted);font-size:12px}
+  #dbText{font-variant-numeric:tabular-nums;font-size:22px;color:var(--text);font-weight:600}
+  .hint{color:var(--muted);font-size:12px;margin-top:6px;word-break:break-word}
+  .hint.ok{color:var(--ok)} .hint.warn{color:var(--warn)} .hint.err{color:var(--err)}
+  .log-panel h2{margin:0 0 6px;font-size:14px}
+  #log{margin:0;max-height:170px;overflow:auto;white-space:pre-wrap;font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#b7c3d0}
+  #log .e{color:var(--err)} #log .w{color:var(--warn)} #log .o{color:var(--ok)}
+  footer{color:var(--muted);font-size:11px;text-align:center;padding:8px 12px 20px}
+  #secureWarn{display:none;background:#3a2a0a;border:1px solid #7a5a10;color:#ffd970;border-radius:8px;padding:10px 12px;margin-bottom:12px;font-size:13px}
+</style>
+</head>
+<body>
+<header>
+  <h1>Webcam &amp; Microphone Test</h1>
+  <p>Standalone browser test page for DroidCam Bridge (or any camera / microphone). Works over <code>http://localhost</code> or HTTPS.</p>
+</header>
+<main>
+  <div id="secureWarn"></div>
+
+  <section class="panel">
+    <div class="row">
+      <label class="chk"><input type="checkbox" id="useCam" checked> Camera</label>
+      <label class="chk"><input type="checkbox" id="useMic" checked> Microphone</label>
+      <label>Camera device <select id="camSelect"><option value="">default</option></select></label>
+      <label>Microphone device <select id="micSelect"><option value="">default</option></select></label>
+      <button id="refreshBtn" type="button">Refresh devices</button>
+    </div>
+    <div class="row">
+      <label>Resolution
+        <select id="resSelect">
+          <option value="">default</option>
+          <option value="640x480">640x480</option>
+          <option value="1280x720">1280x720</option>
+          <option value="1920x1080">1920x1080</option>
+        </select>
+      </label>
+      <label class="chk"><input type="checkbox" id="mirrorChk" checked> Mirror preview</label>
+      <button id="startBtn" class="primary" type="button">Start</button>
+      <button id="stopBtn" type="button" disabled>Stop</button>
+      <button id="snapBtn" type="button" disabled>Snapshot</button>
+    </div>
+  </section>
+
+  <div class="grid">
+    <section class="card">
+      <h2>Camera</h2>
+      <div class="video-wrap">
+        <div id="videoPlaceholder" class="placeholder">Camera is off — press <b>Start</b> and allow access.</div>
+        <video id="video" autoplay muted playsinline></video>
+        <div id="videoInfo" class="badge">camera off</div>
+      </div>
+      <div id="camHint" class="hint"></div>
+    </section>
+
+    <section class="card">
+      <h2>Microphone</h2>
+      <div class="lvl"><span>Sound level</span><span id="dbText">— dBFS</span></div>
+      <div class="meter"><div id="meterFill"></div></div>
+      <label class="chk"><input type="checkbox" id="listenChk"> Play microphone on speakers (hear yourself)</label>
+      <div class="row" style="margin-top:8px">
+        <label>Monitor volume <input type="range" id="listenVol" min="0" max="100" value="40"></label>
+      </div>
+      <div class="hint">Tip: use headphones while monitoring; with speakers the phone microphone can pick up the speakers and feed back.</div>
+      <div id="micHint" class="hint"></div>
+    </section>
+  </div>
+
+  <section class="panel log-panel" style="margin-top:12px">
+    <h2>Log</h2>
+    <pre id="log"></pre>
+  </section>
+</main>
+<footer>DroidCam Bridge test page — no files are uploaded or recorded; everything stays in this browser tab.</footer>
+
+<script>
+(function () {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+  const video = $("video");
+  const camSelect = $("camSelect");
+  const micSelect = $("micSelect");
+  const resSelect = $("resSelect");
+  const mirrorChk = $("mirrorChk");
+  const useCam = $("useCam");
+  const useMic = $("useMic");
+  const startBtn = $("startBtn");
+  const stopBtn = $("stopBtn");
+  const snapBtn = $("snapBtn");
+  const refreshBtn = $("refreshBtn");
+  const listenChk = $("listenChk");
+  const listenVol = $("listenVol");
+  const meterFill = $("meterFill");
+  const dbText = $("dbText");
+  const videoInfo = $("videoInfo");
+  const videoPlaceholder = $("videoPlaceholder");
+  const camHint = $("camHint");
+  const micHint = $("micHint");
+  const logEl = $("log");
+
+  let videoStream = null, audioStream = null;
+  let audioCtx = null, analyser = null, srcNode = null, monitorGain = null;
+  let timeData = null, rafId = 0;
+
+  function log(msg, cls) {
+    const t = new Date().toLocaleTimeString();
+    const span = document.createElement("span");
+    span.textContent = "[" + t + "] " + msg + "\n";
+    if (cls) span.className = cls;
+    logEl.appendChild(span);
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  function setHint(el, text, cls) {
+    el.textContent = text || "";
+    el.className = "hint" + (cls ? " " + cls : "");
+  }
+
+  function describeError(e) {
+    switch (e && e.name) {
+      case "NotAllowedError":
+      case "PermissionDeniedError":
+        return "Permission denied. Click the camera/microphone icon in the address bar and allow access, then press Start again.";
+      case "NotFoundError":
+      case "DevicesNotFoundError":
+        return "No matching device found. Is the bridge running (camera) / is 'DroidCam Bridge Microphone' available?";
+      case "NotReadableError":
+      case "TrackStartError":
+        return "The device is busy or cannot be opened (another app may be using it).";
+      case "OverconstrainedError":
+        return "The selected resolution/device is not supported. Try 'default' resolution.";
+      case "SecurityError":
+        return "Blocked for security reasons. Open this page via http://localhost or HTTPS.";
+      default:
+        return (e && (e.message || e.name)) || String(e);
+    }
+  }
+
+  /* ---------- device list ---------- */
+  async function refreshDevices() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+    try {
+      const devs = await navigator.mediaDevices.enumerateDevices();
+      const cams = devs.filter(d => d.kind === "videoinput");
+      const mics = devs.filter(d => d.kind === "audioinput");
+      fillSelect(camSelect, cams, "default camera");
+      fillSelect(micSelect, mics, "default microphone");
+      const camNames = cams.map(d => d.label).join(" | ");
+      const micNames = mics.map(d => d.label).join(" | ");
+      if (cams.length && !cams.some(d => /droidcam/i.test(d.label))) {
+        setHint(camHint, "Devices: " + (camNames || "(labels hidden until permission is granted)") +
+          " — 'DroidCam Bridge' not listed yet. Start the bridge (Start button in the app) first.", "warn");
+      } else if (cams.some(d => /droidcam/i.test(d.label))) {
+        setHint(camHint, "'DroidCam Bridge' camera found ✓", "ok");
+      } else {
+        setHint(camHint, "No camera listed yet (labels appear after you allow access).");
+      }
+      if (mics.length && !mics.some(d => /droidcam/i.test(d.label))) {
+        setHint(micHint, "Devices: " + (micNames || "(labels hidden until permission is granted)") +
+          " — 'DroidCam Bridge Microphone' not listed yet.", "warn");
+      } else if (mics.some(d => /droidcam/i.test(d.label))) {
+        setHint(micHint, "'DroidCam Bridge Microphone' found ✓", "ok");
+      }
+    } catch (e) {
+      log("enumerateDevices failed: " + describeError(e), "e");
+    }
+  }
+
+  function fillSelect(sel, list, defLabel) {
+    const cur = sel.value;
+    sel.innerHTML = "";
+    const o0 = document.createElement("option");
+    o0.value = "";
+    o0.textContent = defLabel;
+    sel.appendChild(o0);
+    list.forEach((d, i) => {
+      const o = document.createElement("option");
+      o.value = d.deviceId;
+      o.textContent = d.label || (defLabel.split(" ")[0] + " " + (i + 1));
+      sel.appendChild(o);
+    });
+    if ([...sel.options].some(o => o.value === cur)) sel.value = cur;
+  }
+
+  /* ---------- audio meter ---------- */
+  function setupAudio(stream) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    srcNode = audioCtx.createMediaStreamSource(stream);
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 2048;
+    analyser.smoothingTimeConstant = 0.2;
+    timeData = new Float32Array(analyser.fftSize);
+    monitorGain = audioCtx.createGain();
+    monitorGain.gain.value = listenChk.checked ? (listenVol.value / 100) : 0;
+    srcNode.connect(analyser);
+    srcNode.connect(monitorGain);
+    monitorGain.connect(audioCtx.destination);
+    meterLoop();
+  }
+
+  function meterLoop() {
+    if (!analyser) return;
+    analyser.getFloatTimeDomainData(timeData);
+    let sum = 0;
+    for (let i = 0; i < timeData.length; i++) sum += timeData[i] * timeData[i];
+    const rms = Math.sqrt(sum / timeData.length);
+    let db = 20 * Math.log10(Math.max(rms, 1e-6));
+    if (db < -90) db = -90;
+    if (db > 0) db = 0;
+    dbText.textContent = db.toFixed(1) + " dBFS";
+    const pct = Math.max(0, Math.min(100, (db + 60) / 60 * 100));
+    meterFill.style.width = pct.toFixed(1) + "%";
+    rafId = requestAnimationFrame(meterLoop);
+  }
+
+  function teardownAudio() {
+    if (rafId) cancelAnimationFrame(rafId);
+    rafId = 0;
+    try { srcNode && srcNode.disconnect(); } catch (_) {}
+    try { monitorGain && monitorGain.disconnect(); } catch (_) {}
+    try { audioCtx && audioCtx.close(); } catch (_) {}
+    audioCtx = null; analyser = null; srcNode = null; monitorGain = null; timeData = null;
+    meterFill.style.width = "0%";
+    dbText.textContent = "— dBFS";
+  }
+
+  listenChk.addEventListener("change", () => {
+    if (monitorGain) monitorGain.gain.value = listenChk.checked ? (listenVol.value / 100) : 0;
+  });
+  listenVol.addEventListener("input", () => {
+    if (monitorGain && listenChk.checked) monitorGain.gain.value = listenVol.value / 100;
+  });
+
+  /* ---------- start / stop ---------- */
+  async function start() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      log("getUserMedia is not available in this browser/context.", "e");
+      return;
+    }
+    stop(true);
+    const camOn = useCam.checked;
+    const micOn = useMic.checked;
+    if (!camOn && !micOn) {
+      log("Select at least Camera or Microphone.", "w");
+      return;
+    }
+    const constraints = {};
+    if (camOn) {
+      const v = {};
+      if (camSelect.value) v.deviceId = { exact: camSelect.value };
+      if (resSelect.value) {
+        const p = resSelect.value.split("x").map(Number);
+        v.width = { ideal: p[0] };
+        v.height = { ideal: p[1] };
+      }
+      constraints.video = v;
+    }
+    if (micOn) {
+      const a = {};
+      if (micSelect.value) a.deviceId = { exact: micSelect.value };
+      constraints.audio = a;
+    }
+    log("Requesting " + (camOn ? "camera " : "") + (micOn ? "microphone " : "") + "access...");
+    startBtn.disabled = true;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      const vt = stream.getVideoTracks();
+      const at = stream.getAudioTracks();
+      if (vt.length) {
+        videoStream = new MediaStream(vt);
+        video.srcObject = videoStream;
+        video.style.display = "block";
+        videoPlaceholder.style.display = "none";
+        video.onloadedmetadata = () => {
+          const s = vt[0].getSettings ? vt[0].getSettings() : {};
+          const fps = s.frameRate ? (" @ " + Math.round(s.frameRate) + " fps") : "";
+          videoInfo.textContent = video.videoWidth + "×" + video.videoHeight + fps;
+          log("Camera: " + video.videoWidth + "x" + video.videoHeight + fps + " — " + (vt[0].label || "unnamed"), "o");
+        };
+        vt[0].addEventListener("ended", () => log("Camera track ended (device unplugged or permission revoked).", "w"));
+      }
+      if (at.length) {
+        audioStream = new MediaStream(at);
+        setupAudio(audioStream);
+        log("Microphone: " + (at[0].label || "unnamed"), "o");
+        at[0].addEventListener("ended", () => log("Microphone track ended.", "w"));
+      }
+      snapBtn.disabled = !vt.length;
+      stopBtn.disabled = false;
+      if (audioCtx && audioCtx.state === "suspended") await audioCtx.resume();
+      refreshDevices();
+      log("Started.", "o");
+    } catch (e) {
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+      snapBtn.disabled = true;
+      log("getUserMedia failed: " + describeError(e), "e");
+    }
+  }
+
+  function stop(silent) {
+    if (videoStream) videoStream.getTracks().forEach(t => t.stop());
+    if (audioStream) audioStream.getTracks().forEach(t => t.stop());
+    videoStream = null; audioStream = null;
+    video.srcObject = null;
+    video.style.display = "none";
+    videoPlaceholder.style.display = "block";
+    videoInfo.textContent = "camera off";
+    teardownAudio();
+    startBtn.disabled = false;
+    stopBtn.disabled = true;
+    snapBtn.disabled = true;
+    if (!silent) log("Stopped.");
+  }
+
+  function snapshot() {
+    if (!video.videoWidth) return;
+    const c = document.createElement("canvas");
+    c.width = video.videoWidth;
+    c.height = video.videoHeight;
+    const ctx = c.getContext("2d");
+    if (mirrorChk.checked) {
+      ctx.translate(c.width, 0);
+      ctx.scale(-1, 1);
+    }
+    ctx.drawImage(video, 0, 0);
+    const url = c.toDataURL("image/png");
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "snapshot-" + Date.now() + ".png";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    log("Snapshot saved (" + c.width + "x" + c.height + ").", "o");
+  }
+
+  /* ---------- wiring ---------- */
+  startBtn.addEventListener("click", start);
+  stopBtn.addEventListener("click", () => stop(false));
+  snapBtn.addEventListener("click", snapshot);
+  refreshBtn.addEventListener("click", refreshDevices);
+  mirrorChk.addEventListener("change", () => video.classList.toggle("mirror", mirrorChk.checked));
+  video.classList.toggle("mirror", mirrorChk.checked);
+
+  if (!window.isSecureContext) {
+    const w = $("secureWarn");
+    w.style.display = "block";
+    w.textContent = "This page is not in a secure context, so the browser will block camera/microphone access. " +
+      "Serve it from http://localhost (e.g. python3 -m http.server) or HTTPS.";
+  }
+  if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+    navigator.mediaDevices.addEventListener("devicechange", () => {
+      log("Device list changed.");
+      refreshDevices();
+    });
+  }
+  refreshDevices();
+  log("Ready. Press Start — the browser will ask for camera and microphone permission.");
+})();
+</script>
+</body>
+</html>

@@ -158,6 +158,21 @@ loopback device.
   `hw:Loopback,1,0` as **DroidCam Bridge Microphone**.
 - See [docs/PROTOCOL.md](docs/PROTOCOL.md) for protocol details.
 
+## Browser test page
+
+`tools/webcam-test.html` is a standalone page to test the virtual camera and
+microphone from any browser (permission prompt, live preview, resolution/FPS,
+microphone level in dBFS, speaker monitoring, snapshot):
+
+```bash
+python3 -m http.server --bind 127.0.0.1 --directory tools 8765
+# open http://127.0.0.1:8765/webcam-test.html
+```
+
+In the device lists pick **DroidCam Bridge** and **DroidCam Bridge Microphone**
+(labels appear after granting permission). Browsers only allow media access in
+a secure context (`http://localhost` or HTTPS).
+
 ## Project layout
 
 ```
@@ -166,6 +181,7 @@ droidcam-linux/
 ├── bin/droidcam-bridge-gui    PySide6 GUI
 ├── data/                      module configs, PipeWire drop-in, desktop entry
 ├── docs/PROTOCOL.md           protocol notes
+├── tools/webcam-test.html     standalone browser test page
 ├── install.sh                 multi-distro installer
 └── uninstall.sh
 ```
