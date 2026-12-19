@@ -26,8 +26,9 @@ video and audio**, works over **WiFi or USB (adb)**, and needs no OBS Studio.
 - **Rotation**: 0°, 90°, 180°, 270° — fixed in the virtual camera output
 - **Test window**: live camera preview, microphone level meter (dB) and
   “play on speakers” monitoring
-- **Stable audio**: 280 ms jitter pre-buffer absorbs the bursty AAC delivery
-  of the app, avoiding choppy sound
+- **Optional jitter buffer**: `DROIDCAM_PREBUFFER_FRAMES` (e.g. `12` ≈ 280 ms)
+  absorbs the bursty AAC delivery of the app at the cost of extra latency;
+  default is `0` (no pre-buffer, lowest latency)
 - Auto-reconnect, single-instance guard, clean shutdown of child processes
 - Works on **PipeWire** desktops (KDE Plasma, GNOME, …) and falls back to
   PulseAudio for the microphone source
@@ -132,9 +133,9 @@ loopback device.
   Bridge"` (or `pactl list short sources | grep droidcam`). The source is set
   as the default input by the installer. The backend log must show
   `audio stream started -> hw:Loopback,0,0 ...`.
-- **Audio is choppy**: the 280 ms pre-buffer already absorbs the app’s bursty
-  AAC delivery. On weak WiFi, prefer USB (adb) or lower the video resolution
-  (video shares the same link).
+- **Audio is choppy**: run with `DROIDCAM_PREBUFFER_FRAMES=12` (environment
+  variable) to add a ~280 ms jitter buffer. On weak WiFi, prefer USB (adb) or
+  lower the video resolution (video shares the same link).
 - **Camera not listed in apps**: start the bridge first, then open/refresh the
   application; the virtual device only exposes capture capabilities while a
   stream is running.

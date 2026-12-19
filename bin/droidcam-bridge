@@ -311,6 +311,11 @@ def video_loop():
                 time.sleep(2)
 
 
+# Number of 23 ms AAC frames collected before playback starts (jitter buffer).
+# 0 = old behaviour (no pre-buffer).  Override with DROIDCAM_PREBUFFER_FRAMES.
+PREBUF_FRAMES = int(os.environ.get("DROIDCAM_PREBUFFER_FRAMES", "0"))
+
+
 def audio_loop():
     req = b"GET /v2/audio"
     ff = None
@@ -340,12 +345,11 @@ def audio_loop():
                 if asc is None or len(asc) < 2:
                     continue
                 if ff is None or ff.poll() is not None:
-                    # Jitter buffer: collect the first ~280 ms of frames before
-                    # starting playback.  DroidCam delivers AAC frames in small
-                    # bursts; without this lead the ALSA loopback underruns and
-                    # the audio sounds choppy.
+                    # Optional jitter buffer: collect PREBUF_FRAMES frames before
+                    # starting playback.  With 0 the stream starts on the first
+                    # frame (no pre-buffer).
                     prebuf.append(payload)
-                    if len(prebuf) < 12:
+                    if len(prebuf) < max(1, PREBUF_FRAMES):
                         continue
                     ff = subprocess.Popen(
                         FFMPEG + ["-probesize", "32", "-analyzeduration", "0",
@@ -361,7 +365,7 @@ def audio_loop():
                     except (BrokenPipeError, OSError):
                         raise ConnectionError("ffmpeg audio pipe closed")
                     prebuf.clear()
-                    log("audio stream started -> hw:Loopback,0,0 (DroidCam Bridge Microphone) [%s] (280 ms pre-buffer)" % mode)
+                    log("audio stream started -> hw:Loopback,0,0 (DroidCam Bridge Microphone) [%s] (pre-buffer: %d frames)" % (mode, PREBUF_FRAMES))
                     continue
                 try:
                     ff.stdin.write(adts_header(asc, len(payload)) + payload)

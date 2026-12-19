@@ -51,9 +51,9 @@ GET /v5/video/jpg/<width>x<height>/port/<usb_port>/os/<os-id>/obs/<obs-ver>/clie
 - The backend prepends a 7-byte ADTS header (built from the
   `AudioSpecificConfig`) to each frame before feeding ffmpeg.
 - The app sends frames in small bursts (median inter-arrival ~23 ms, p95
-  ~46 ms, max ~70–90 ms). Without buffering the ALSA loopback underruns and
-  the audio is choppy; the backend therefore collects the first 12 frames
-  (~280 ms) before starting ffmpeg.
+  ~46 ms, max ~70–90 ms). Without buffering the ALSA loopback can underrun and
+  the audio sounds choppy; the backend optionally collects N frames before
+  starting ffmpeg (`DROIDCAM_PREBUFFER_FRAMES`, e.g. 12 ≈ 280 ms, default 0).
 - Legacy `CMD /v2/audio` (and the old UDP port 4748 / Speex stream) is
   answered with `legacy audio is not supported` / HTTP 404.
 
