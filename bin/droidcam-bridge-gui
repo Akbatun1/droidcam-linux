@@ -229,11 +229,6 @@ class TestWindow(QDialog):
             self.mic_leftover = b""
         if not data:
             return
-        if self.chk_listen.isChecked():
-            if self.lproc is None or self.lproc.state() == QProcess.ProcessState.NotRunning:
-                self.start_listen()
-            if self.lproc is not None:
-                self.lproc.write(data)
         arr = array.array("h")
         arr.frombytes(data)
         n = len(arr)
@@ -259,17 +254,23 @@ class TestWindow(QDialog):
             self.mic_status.setStyleSheet("color:#888;")
 
     def start_listen(self):
+        # Independent pipeline: audio is relayed by the shell pipe, never by
+        # the Qt main thread, so video preview / GUI work cannot cause dropouts.
         if self._closing:
             return
+        self.stop_listen()
         self.lproc = QProcess(self)
         self.lproc.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
-        self.lproc.start("pw-cat", ["--playback", "--raw", "--format=s16", "--rate=16000",
-                                    "--channels=1", "--latency=150ms", "-"])
+        cmd = ("pw-cat --record --raw --target=%s --format=s16 --rate=16000 --channels=1 --latency=100ms - "
+               "| pw-cat --playback --raw --format=s16 --rate=16000 --channels=1 --latency=200ms -") % MIC_TARGET
+        self.lproc.start("sh", ["-c", cmd])
 
     def stop_listen(self):
         if self.lproc is not None:
             try:
-                self.lproc.closeWriteChannel()
+                pid = self.lproc.processId()
+                if pid:
+                    subprocess.run(["pkill", "-TERM", "-P", str(pid)], capture_output=True, timeout=2)
                 self.lproc.terminate()
                 if not self.lproc.waitForFinished(400):
                     self.lproc.kill()
@@ -282,8 +283,7 @@ class TestWindow(QDialog):
         if self._closing:
             return
         if on:
-            if self.lproc is None or self.lproc.state() == QProcess.ProcessState.NotRunning:
-                self.start_listen()
+            self.start_listen()
         else:
             self.stop_listen()
 
